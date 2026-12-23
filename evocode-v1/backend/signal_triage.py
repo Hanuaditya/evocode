@@ -160,8 +160,11 @@ def cluster_comment_into_signal(comment_body: str, route_path: str, db: Session)
             sig_text = f"{s.title} {s.canonical_summary or ''}".lower()
             if any(w in sig_text for w in meaningful):
                 logger.info(f"[signal_triage] Fast matched comment into Signal #{s.id} ('{s.title}')")
-                if s.canonical_summary and clean_text.lower() not in s.canonical_summary.lower():
-                    s.canonical_summary = f"{s.canonical_summary} | {clean_text}"
+                existing_summary = (s.canonical_summary or "").strip()
+                existing_chunks = [c.strip().lower() for c in existing_summary.split("|") if c.strip()]
+                norm_new = clean_text.lower()
+                if norm_new not in existing_chunks and norm_new not in existing_summary.lower():
+                    s.canonical_summary = f"{existing_summary} | {clean_text}" if existing_summary else clean_text
                 return s
 
     # Immediate new FeatureSignal creation — fast & responsive for demo
@@ -214,8 +217,8 @@ def trigger_autonomous_build(
     background_tasks: Optional[BackgroundTasks] = None
 ) -> bool:
     """
-    Transitions a signal from gathering_votes to queued when the upvote threshold is reached.
-    Logs an AuditEvent. In Phase 3, wires up full agent orchestrator execution.
+    Transitions a signal from gathering_votes to queued when the upvote threshold is reached,
+    logs an AuditEvent, and schedules run_signal_orchestrator via FastAPI BackgroundTasks.
     """
     signal = db.query(FeatureSignal).filter(FeatureSignal.id == signal_id).first()
     if not signal:
@@ -240,8 +243,8 @@ def trigger_autonomous_build(
     db.commit()
     logger.info(f"[signal_triage] Signal #{signal.id} reached upvote threshold → status changed to queued")
 
-    # In Phase 3, we add:
-    # if background_tasks:
-    #     background_tasks.add_task(run_signal_orchestrator, signal.id)
+    if background_tasks:
+        from utils.signal_orchestrator import run_signal_orchestrator
+        background_tasks.add_task(run_signal_orchestrator, signal.id)
 
     return True

@@ -1,6 +1,7 @@
 "use client";
 
 import React, { useState, useEffect, useRef, useCallback } from "react";
+import { BACKEND_URL } from "@/lib/config";
 
 // ---------------------------------------------------------------------------
 // Types
@@ -43,7 +44,7 @@ interface ExecutionResult {
 interface LiveTerminalProps {
   featureId: number;
   onComplete?: (result: ExecutionResult) => void;
-  /** Backend base URL — defaults to http://127.0.0.1:8000 */
+  /** Backend base URL — defaults to BACKEND_URL from @/lib/config */
   apiBase?: string;
 }
 
@@ -120,7 +121,7 @@ const typeGlyph = (type: LogType): string => {
 export default function LiveTerminal({
   featureId,
   onComplete,
-  apiBase = "http://127.0.0.1:8000",
+  apiBase = BACKEND_URL,
 }: LiveTerminalProps) {
   const [logs, setLogs] = useState<LogEntry[]>([]);
   const [isRunning, setIsRunning] = useState(false);

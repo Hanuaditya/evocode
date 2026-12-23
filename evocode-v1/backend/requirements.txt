@@ -8,3 +8,12 @@ python-dotenv
 pydantic
 pydantic-settings
 sse-starlette
+langgraph
+langchain-groq
+langchain-openai
+tree-sitter
+tree-sitter-javascript
+tree-sitter-typescript
+tree-sitter-python
+playwright
+pytest

@@ -5,8 +5,7 @@ import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { RippleButton } from "@/components/ui/ripple-button";
 import { ArrowLeft, Sparkles } from "lucide-react";
-
-const BACKEND = "http://localhost:8000";
+import { BACKEND_URL } from "@/lib/config";
 
 export default function NewFeaturePage() {
   const router = useRouter();
@@ -24,20 +23,19 @@ export default function NewFeaturePage() {
     setSubmitting(true);
     setError("");
     try {
-      const res = await fetch(`${BACKEND}/api/report`, {
+      const res = await fetch(`${BACKEND_URL}/api/signals`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
-          title,
-          body: description,
-          author: "Sri Hari",
-          source_url: "https://github.com/evocode",
+          title: title.trim(),
+          canonical_summary: description.trim(),
+          route_path: "/",
         }),
       });
       if (!res.ok) throw new Error(`Error ${res.status}`);
       const data = await res.json();
-      // Navigate to the build page for the new issue
-      router.push(`/developer/build/${data.id ?? data.issue_id ?? "new"}`);
+      // Navigate to the build page for the new signal
+      router.push(`/developer/build/${data.id}`);
     } catch (err: unknown) {
       setError(err instanceof Error ? err.message : "Failed to create feature. Is the backend running?");
       setSubmitting(false);

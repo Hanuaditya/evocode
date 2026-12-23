@@ -107,28 +107,48 @@ def judge_visual_diff(
         logger.warning(f"[visual_verifier] Visual verdict: FAILED due to console errors: {critique}")
         return {
             "passed": False,
+            "status": "failed",
             "critique": critique,
             "confidence": 30,
             "console_errors": console_errors
         }
 
-    # 2. Check if visual verifier is disabled or files missing
+    # 2. Check if visual verifier is disabled
     enable_verifier = os.getenv("ENABLE_VISUAL_VERIFIER", "false").lower() == "true"
-    if not enable_verifier or not os.path.exists(after_img_path):
+    if not enable_verifier:
         return {
             "passed": True,
-            "critique": "Visual verification check passed: no console errors or visual regressions detected.",
-            "confidence": 85,
+            "status": "skipped",
+            "critique": "Visual verifier disabled via ENABLE_VISUAL_VERIFIER=false.",
+            "confidence": None,
             "console_errors": []
         }
 
-    # 3. Gemini Vision Multimodal Judge
+    if not after_img_path or not os.path.isfile(after_img_path):
+        return {
+            "passed": False,
+            "status": "error",
+            "critique": f"Visual verifier error: AFTER screenshot not found at '{after_img_path}'.",
+            "confidence": 0,
+            "console_errors": []
+        }
+
+    # 3. Gemini Vision Multimodal Judge (Before + After when both exist)
     try:
         llm = get_coding_llm(temperature=0.0)
 
+        has_before = bool(before_img_path and os.path.isfile(before_img_path))
+        if has_before:
+            with open(before_img_path, "rb") as f:
+                before_b64 = base64.b64encode(f.read()).decode("utf-8")
         with open(after_img_path, "rb") as f:
             after_b64 = base64.b64encode(f.read()).decode("utf-8")
 
+        comparison_instruction = (
+            "Compare the BEFORE screenshot and the AFTER screenshot."
+            if has_before
+            else "Inspect the rendered AFTER screenshot."
+        )
         prompt = f"""You are an automated visual QA judge evaluating whether a code change fulfilled a user request.
 
 User Request:
@@ -136,7 +156,7 @@ User Request:
 {user_request}
 </user_comment>
 
-Inspect the rendered UI screenshot.
+{comparison_instruction}
 Check:
 1. Did the requested UI change take effect cleanly?
 2. Are there obvious visual defects, overlapping text, cut-off buttons, or broken alignment?
@@ -149,42 +169,58 @@ Respond strictly in valid JSON format:
 }}"""
 
         from langchain_core.messages import HumanMessage
-        message = HumanMessage(
-            content=[
-                {"type": "text", "text": prompt},
-                {
-                    "type": "image_url",
-                    "image_url": {"url": f"data:image/png;base64,{after_b64}"}
-                }
-            ]
-        )
+        content_blocks: List[Dict[str, Any]] = [{"type": "text", "text": prompt}]
+        if has_before:
+            content_blocks.append({"type": "text", "text": "BEFORE screenshot"})
+            content_blocks.append({
+                "type": "image_url",
+                "image_url": {"url": f"data:image/png;base64,{before_b64}"}
+            })
+        content_blocks.append({"type": "text", "text": "AFTER screenshot"})
+        content_blocks.append({
+            "type": "image_url",
+            "image_url": {"url": f"data:image/png;base64,{after_b64}"}
+        })
 
-        resp = llm.invoke([message])
-        content_text = resp.content if hasattr(resp, "content") else str(resp)
+        resp = llm.invoke([HumanMessage(content=content_blocks)])
+        raw_content = resp.content if hasattr(resp, "content") else str(resp)
+        if isinstance(raw_content, list):
+            content_text = "".join(
+                p.get("text", "") if isinstance(p, dict) else str(p) for p in raw_content
+            ).strip()
+        else:
+            content_text = str(raw_content).strip()
 
-        # Parse JSON from response
-        clean_json = content_text.strip()
+        clean_json = content_text
         if clean_json.startswith("```json"):
             clean_json = clean_json[7:]
         if clean_json.startswith("```"):
             clean_json = clean_json[3:]
         if clean_json.endswith("```"):
             clean_json = clean_json[:-3]
+        clean_json = clean_json.strip()
+        start = clean_json.find("{")
+        end = clean_json.rfind("}")
+        if start != -1 and end != -1 and end > start:
+            clean_json = clean_json[start:end + 1]
 
-        data = json.loads(clean_json.strip())
+        data = json.loads(clean_json)
+        passed = bool(data.get("passed", False))
         return {
-            "passed": bool(data.get("passed", True)),
-            "critique": data.get("critique", "Visual critique passed."),
-            "confidence": int(data.get("confidence", 85)),
+            "passed": passed,
+            "status": "passed" if passed else "failed",
+            "critique": str(data.get("critique", "")),
+            "confidence": int(data.get("confidence", 0)),
             "console_errors": []
         }
 
     except Exception as e:
-        logger.warning(f"[visual_verifier] Gemini Vision Judge call failed: {e}. Defaulting to passed.")
+        logger.error(f"[visual_verifier] Gemini Vision Judge call failed: {e}")
         return {
-            "passed": True,
-            "critique": f"Visual verification completed (fallback mode: {e})",
-            "confidence": 80,
+            "passed": False,
+            "status": "error",
+            "critique": f"Visual verifier error: {e}",
+            "confidence": 0,
             "console_errors": []
         }
 

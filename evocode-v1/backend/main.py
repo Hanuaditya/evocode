@@ -9,6 +9,7 @@ from typing import Optional
 from fastapi import FastAPI, Depends, HTTPException, BackgroundTasks, Query, Request, Header
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import StreamingResponse
+from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 from sqlalchemy.orm import Session
 from dotenv import load_dotenv
@@ -60,6 +61,14 @@ async def lifespan(app: FastAPI):
 # Initialize FastAPI instance
 app = FastAPI(title="EvoCode V2 API", lifespan=lifespan)
 
+# Static screenshot serving
+_BACKEND_DIR = os.path.dirname(os.path.abspath(__file__))
+_SCREENSHOTS_DIR = os.path.join(_BACKEND_DIR, "screenshots")
+_TEST_SCREENSHOTS_DIR = os.path.join(_BACKEND_DIR, "test_screenshots")
+os.makedirs(_SCREENSHOTS_DIR, exist_ok=True)
+os.makedirs(_TEST_SCREENSHOTS_DIR, exist_ok=True)
+app.mount("/static/screenshots", StaticFiles(directory=_TEST_SCREENSHOTS_DIR), name="screenshots")
+
 # Add CORS Middleware — allow all local origins for demo
 app.add_middleware(
     CORSMiddleware,
@@ -94,6 +103,12 @@ class CommentCreateRequest(BaseModel):
 
 class UpvoteRequest(BaseModel):
     voter_fingerprint: str   # hashed browser fingerprint — no PII
+
+class SignalCreateRequest(BaseModel):
+    title: str
+    canonical_summary: str
+    route_path: Optional[str] = "/"
+    status: Optional[str] = "gathering_votes"
 
 
 # -----------------
@@ -145,8 +160,20 @@ def health_check():
 def resolve_dynamic_target_file(bug_text: str, default_path: str = "") -> str:
     """
     Dynamically maps a feature request or bug report to the exact target file
-    in the target repository based on content keywords and file structure.
+    in the target repository using two-stage AST repo localization, falling
+    back to keyword heuristics only if the locator fails or returns nothing.
     """
+    repo_path = os.getenv("REPO_PATH", "")
+    if repo_path and os.path.isdir(repo_path):
+        try:
+            from utils.code_agent_with_tools import locate_target_files
+            located = locate_target_files(bug_text, repo_path)
+            if located.get("primary_files"):
+                logger.info(f"[resolve_target] Located primary file via AST locator: {located['primary_files'][0]}")
+                return located["primary_files"][0]
+        except Exception as exc:
+            logger.warning(f"[resolve_target] AST locator failed, falling back to keywords: {exc}")
+
     text_lower = bug_text.lower()
     
     # Direct keyword mapping for high accuracy
@@ -258,7 +285,7 @@ def get_feature(feature_id: int, db: Session = Depends(get_db)):
             } for a in feature.fix_attempts
         ],
         "plan_markdown": plan_markdown,
-        "confidence_score": feature.confidence_score if feature.confidence_score is not None else 92,
+        "confidence_score": feature.confidence_score,
         "requires_human": feature.requires_human or False,
         "is_critical": feature.requires_human or False,
     }
@@ -271,25 +298,12 @@ def generate_plan(issue_id: int, db: Session = Depends(get_db)):
     Calls Gemini to produce a structured implementation plan + confidence score.
     Saves result to the database. Does NOT start the coding agent.
     """
-    from langchain_google_genai import ChatGoogleGenerativeAI
-    from langchain_core.messages import HumanMessage
+    from llm_router import call_with_fallback
     import json as _json
 
     issue = db.query(IssueReport).filter(IssueReport.id == issue_id).first()
     if not issue:
         raise HTTPException(status_code=404, detail=f"Issue {issue_id} not found")
-
-    api_key = os.getenv("GEMINI_API_KEY")
-    if not api_key:
-        raise HTTPException(status_code=500, detail="GEMINI_API_KEY not set")
-
-    model_name = os.getenv("GEMINI_PRIMARY_MODEL", "gemini-2.5-flash")
-    planner_llm = ChatGoogleGenerativeAI(
-        model=model_name,
-        google_api_key=api_key,
-        temperature=0.2,
-        convert_system_message_to_human=True,
-    )
 
     planning_prompt = f"""You are a senior software engineer triaging a code change request.
 
@@ -310,33 +324,34 @@ The JSON must have exactly these keys:
 Return ONLY the raw JSON object. No explanation. No markdown."""
 
     try:
-        response = planner_llm.invoke([HumanMessage(content=planning_prompt)])
-        if isinstance(response.content, list):
-            raw = "".join([p.get("text", "") if isinstance(p, dict) else str(p) for p in response.content]).strip()
-        else:
-            raw = str(response.content).strip()
+        raw = call_with_fallback(
+            prompt=planning_prompt,
+            purpose="coding",
+            temperature=0.2,
+        ).strip()
         # Strip any accidental markdown fences
         if raw.startswith("```"):
             raw = raw.split("\n", 1)[-1].rsplit("```", 1)[0].strip()
         plan_data = _json.loads(raw)
+        confidence_score = int(plan_data.get("confidence_score", 0))
+        requires_human = bool(plan_data.get("requires_human", confidence_score < 70))
+        implementation_plan = plan_data["implementation_plan"]
     except Exception as exc:
-        logger.error(f"[plan] Gemini planning failed: {exc}")
-        # Fallback: minimal plan if Gemini fails
-        plan_data = {
-            "implementation_plan": (
-                f"# Plan for Issue #{issue.id}\n\n"
-                f"## Task\n{issue.bug_text}\n\n"
-                f"## Target File\n`{issue.file_path}`\n\n"
-                f"## Steps\n1. Read the file.\n2. Apply the change.\n3. Write it back."
-            ),
-            "confidence_score": 85,
-            "requires_human": False,
-        }
+        logger.error(f"[plan] LLM planning failed: {exc}")
+        implementation_plan = (
+            f"# Plan for Issue #{issue.id}\n\n"
+            f"## Status\nAutomated planning failed and requires manual review.\n\n"
+            f"## Error\n`{exc}`\n\n"
+            f"## Task\n{issue.bug_text}\n\n"
+            f"## Target File\n`{issue.file_path}`"
+        )
+        confidence_score = 0
+        requires_human = True
 
     # Persist to DB
-    issue.proposed_plan    = plan_data["implementation_plan"]
-    issue.confidence_score = int(plan_data.get("confidence_score", 85))
-    issue.requires_human   = bool(plan_data.get("requires_human", False))
+    issue.proposed_plan    = implementation_plan
+    issue.confidence_score = confidence_score
+    issue.requires_human   = requires_human
     issue.status           = "planned"
     db.commit()
 
@@ -652,6 +667,36 @@ def _signal_summary(s: FeatureSignal) -> dict:
 
 
 # ---------------------------------------------------------------------------
+# POST /api/signals  — Manually create a FeatureSignal (V2)
+# ---------------------------------------------------------------------------
+@app.post("/api/signals")
+def create_signal(req: SignalCreateRequest, db: Session = Depends(get_db)):
+    """Creates a FeatureSignal manually and records a triage audit event."""
+    initial_status = req.status if req.status in {"gathering_votes", "queued"} else "gathering_votes"
+    signal = FeatureSignal(
+        title=req.title.strip(),
+        canonical_summary=req.canonical_summary.strip(),
+        route_path=(req.route_path or "/").strip() or "/",
+        status=initial_status,
+    )
+    db.add(signal)
+    db.flush()
+    db.add(AuditEvent(
+        signal_id=signal.id,
+        stage="triage",
+        event_type="signal_created_manually",
+        payload_json=json.dumps({
+            "title": signal.title,
+            "route_path": signal.route_path,
+            "status": signal.status,
+        }),
+    ))
+    db.commit()
+    db.refresh(signal)
+    return _signal_summary(signal)
+
+
+# ---------------------------------------------------------------------------
 # GET /api/signals  — List all signals (replaces hardcoded tickets array)
 # ---------------------------------------------------------------------------
 @app.get("/api/signals")
@@ -673,6 +718,18 @@ def list_signals(
         q = q.order_by(FeatureSignal.created_at.desc())
     signals = q.all()
     return [_signal_summary(s) for s in signals]
+
+
+def _format_screenshot_url(raw_path: Optional[str]) -> Optional[str]:
+    if not raw_path:
+        return None
+    normalized = raw_path.replace("\\", "/")
+    if normalized.startswith(("http://", "https://", "/static/")):
+        return normalized
+    if "test_screenshots/" in normalized:
+        filename = normalized.split("test_screenshots/", 1)[1].lstrip("/")
+        return f"/static/screenshots/{filename}"
+    return f"/static/screenshots/{os.path.basename(normalized)}"
 
 
 # ---------------------------------------------------------------------------
@@ -729,8 +786,8 @@ def get_signal(signal_id: int, db: Session = Depends(get_db)):
         "plan_markdown":       s.plan_markdown,
         "strategy_guide":      s.strategy_guide,
         "diff_patch":          s.diff_patch,
-        "before_img_path":     s.before_img_path,
-        "after_img_path":      s.after_img_path,
+        "before_img_path":     _format_screenshot_url(s.before_img_path),
+        "after_img_path":      _format_screenshot_url(s.after_img_path),
         "visual_verdict":      json.loads(s.visual_verdict) if s.visual_verdict else None,
         "github_issue_number": s.github_issue_number,
         "github_pr_number":    s.github_pr_number,
@@ -769,7 +826,7 @@ async def stream_signal(signal_id: int, db: Session = Depends(get_db)):
             "data":  json.dumps({"message": f"Streaming signal #{signal_id}", "status": signal.status}),
         }
 
-        terminal_statuses = {"approved_shipped", "failed", "rejected", "assist_mode_blocked"}
+        terminal_statuses = {"approved_shipped", "pr_ready", "failed", "rejected", "assist_mode_blocked"}
         while True:
             # Fresh session per tick to pick up commits from background workers
             tick_db = SessionLocal()
@@ -820,9 +877,19 @@ async def stream_signal(signal_id: int, db: Session = Depends(get_db)):
 # POST /api/comments  — Receive a comment from the target website
 # ---------------------------------------------------------------------------
 def _run_triage_in_background(comment_id: int, signal_id: int, body: str, route_path: str, author_name: str):
-    """Background task: LLM vagueness check + AI clarification storage (non-blocking)."""
+    """Background task: summary synthesis (when merged) + LLM vagueness check (non-blocking)."""
+    db = SessionLocal()
     try:
-        db = SessionLocal()
+        # Synthesize merged canonical_summary without duplicate raw appends
+        sig = db.query(FeatureSignal).filter(FeatureSignal.id == signal_id).first()
+        if sig and sig.canonical_summary and " | " in sig.canonical_summary:
+            try:
+                from signal_triage import merge_canonical_summary
+                base_summary = sig.canonical_summary.rsplit(" | ", 1)[0].strip()
+                sig.canonical_summary = merge_canonical_summary(base_summary, body)
+            except Exception as merge_exc:
+                logger.warning(f"[triage_bg] Summary merge warning for signal {signal_id}: {merge_exc}")
+
         is_vague, ai_reply = check_vagueness(body)
 
         # Store AI clarification reply if vague
@@ -851,14 +918,11 @@ def _run_triage_in_background(comment_id: int, signal_id: int, body: str, route_
         )
         db.add(audit)
         db.commit()
-        db.close()
         logger.info(f"[triage_bg] Comment {comment_id} triage complete — is_vague={is_vague}")
     except Exception as e:
         logger.warning(f"[triage_bg] Background triage failed for comment {comment_id}: {e}")
-        try:
-            db.close()
-        except Exception:
-            pass
+    finally:
+        db.close()
 
 
 @app.post("/api/comments")
@@ -929,19 +993,28 @@ def list_comments(route: Optional[str] = Query(None), db: Session = Depends(get_
         q = q.filter(Comment.route_path == route)
     comments = q.order_by(Comment.created_at.desc()).limit(50).all()
 
+    signal_ids = {c.signal_id for c in comments if c.signal_id}
+    signals_by_id = (
+        {
+            s.id: s
+            for s in db.query(FeatureSignal).filter(FeatureSignal.id.in_(signal_ids)).all()
+        }
+        if signal_ids
+        else {}
+    )
+
     result = []
     for c in comments:
         signal_status = None
         raw_status = None
         pr_url = None
         preview_url = None
-        if c.signal_id:
-            sig = db.query(FeatureSignal).filter(FeatureSignal.id == c.signal_id).first()
-            if sig:
-                signal_status = _STATUS_LABEL.get(sig.status, sig.status)
-                raw_status = sig.status
-                pr_url = sig.github_pr_url
-                preview_url = sig.preview_url
+        sig = signals_by_id.get(c.signal_id) if c.signal_id else None
+        if sig:
+            signal_status = _STATUS_LABEL.get(sig.status, sig.status)
+            raw_status = sig.status
+            pr_url = sig.github_pr_url
+            preview_url = sig.preview_url
         result.append({
             "id":                 c.id,
             "signal_id":          c.signal_id,
@@ -1044,29 +1117,52 @@ def approve_signal(
 
     # Call GitHubManager to squash merge and delete branch
     merge_sha = None
+    merged = False
     gh_token = os.getenv("GITHUB_TOKEN")
     gh_owner = os.getenv("REPO_OWNER")
     gh_name = os.getenv("REPO_NAME")
 
-    if gh_token and gh_owner and gh_name and signal.github_pr_number:
+    if signal.github_pr_number:
+        if not (gh_token and gh_owner and gh_name):
+            raise HTTPException(
+                status_code=502,
+                detail="GitHub merge failed: missing GITHUB_TOKEN, REPO_OWNER, or REPO_NAME",
+            )
         try:
             gh = GitHubManager(gh_token, gh_owner, gh_name)
             auth_res = gh.authenticate()
-            if auth_res.get("success"):
-                merge_res = gh.merge_pull_request(
-                    signal.github_pr_number,
-                    commit_title=f"Merge PR #{signal.github_pr_number}: {signal.title}"
+            if not auth_res.get("success"):
+                raise HTTPException(
+                    status_code=502,
+                    detail=f"GitHub merge failed: {auth_res.get('error', 'authentication failed')}",
                 )
-                if merge_res.get("success"):
-                    merge_sha = merge_res.get("data", {}).get("sha")
-                if signal.branch_name:
-                    gh.delete_branch(signal.branch_name)
-                if signal.github_issue_number:
-                    gh.close_issue(signal.github_issue_number, comment=f"Auto-closed by EvoCode: Closes #{signal.github_issue_number} upon squash-merging PR #{signal.github_pr_number}")
-            else:
-                logger.warning(f"[approve_signal] GitHub auth notice: {auth_res.get('error')}. Proceeding with state transition.")
+            merge_res = gh.merge_pull_request(
+                signal.github_pr_number,
+                commit_title=f"Merge PR #{signal.github_pr_number}: {signal.title}"
+            )
+            if not merge_res.get("success"):
+                raise HTTPException(
+                    status_code=502,
+                    detail=f"GitHub merge failed: {merge_res.get('error', 'merge rejected')}",
+                )
+            merge_sha = merge_res.get("data", {}).get("sha")
+            merged = bool(merge_res.get("data", {}).get("merged", True))
+        except HTTPException:
+            raise
         except Exception as e:
-            logger.warning(f"[approve_signal] GitHub merge call notice: {e}. Marking approved in database.")
+            raise HTTPException(status_code=502, detail=f"GitHub merge failed: {e}")
+
+        # Best-effort post-merge cleanup (PR is already merged on GitHub)
+        try:
+            if signal.branch_name:
+                gh.delete_branch(signal.branch_name)
+            if signal.github_issue_number:
+                gh.close_issue(
+                    signal.github_issue_number,
+                    comment=f"Auto-closed by EvoCode: Closes #{signal.github_issue_number} upon squash-merging PR #{signal.github_pr_number}",
+                )
+        except Exception as cleanup_err:
+            logger.warning(f"[approve_signal] Post-merge cleanup notice: {cleanup_err}")
 
     signal.status = "approved_shipped"
     db.add(AuditEvent(
@@ -1078,7 +1174,7 @@ def approve_signal(
     db.commit()
     return {
         "approved": True,
-        "merged": True,
+        "merged": merged,
         "merge_sha": merge_sha,
         "pr_url": signal.github_pr_url,
         "status": signal.status
@@ -1128,9 +1224,15 @@ def reject_signal(signal_id: int, db: Session = Depends(get_db)):
 # POST /api/signals/{id}/retry  — Re-queue with edited plan
 # ---------------------------------------------------------------------------
 @app.post("/api/signals/{signal_id}/retry")
-def retry_signal(signal_id: int, plan_markdown: Optional[str] = None, db: Session = Depends(get_db)):
+def retry_signal(
+    signal_id: int,
+    background_tasks: BackgroundTasks,
+    plan_markdown: Optional[str] = None,
+    db: Session = Depends(get_db),
+):
     """
-    Accepts an edited plan_markdown, resets status to queued, re-runs orchestrator.
+    Accepts an edited plan_markdown, resets status to queued, and schedules
+    run_signal_orchestrator via FastAPI BackgroundTasks.
     """
     signal = db.query(FeatureSignal).filter(FeatureSignal.id == signal_id).first()
     if not signal:
@@ -1147,6 +1249,9 @@ def retry_signal(signal_id: int, plan_markdown: Optional[str] = None, db: Sessio
         payload_json=json.dumps({"new_plan_provided": bool(plan_markdown)}),
     ))
     db.commit()
+
+    from utils.signal_orchestrator import run_signal_orchestrator
+    background_tasks.add_task(run_signal_orchestrator, signal.id)
     return {"queued": True, "signal_id": signal.id}
 
 
@@ -1170,12 +1275,14 @@ async def github_webhook(
 
     # Signature verification
     secret = os.getenv("GITHUB_WEBHOOK_SECRET")
-    if secret and secret != "your_webhook_secret_here" and x_hub_signature_256:
+    if secret and secret != "your_webhook_secret_here":
         import hmac
         import hashlib
+        if not x_hub_signature_256:
+            raise HTTPException(status_code=401, detail="Invalid or missing HMAC-SHA256 webhook signature")
         computed = "sha256=" + hmac.new(secret.encode("utf-8"), raw_body, hashlib.sha256).hexdigest()
         if not hmac.compare_digest(computed, x_hub_signature_256):
-            raise HTTPException(status_code=401, detail="Invalid HMAC-SHA256 webhook signature")
+            raise HTTPException(status_code=401, detail="Invalid or missing HMAC-SHA256 webhook signature")
 
     try:
         payload = json.loads(raw_body.decode("utf-8")) if raw_body else {}
@@ -1236,29 +1343,23 @@ async def github_webhook(
                 )
 
             if not matched_signal:
-                matched_signal = (
-                    db.query(FeatureSignal)
-                    .filter(FeatureSignal.status.in_(["pr_ready", "approved_shipped"]))
-                    .order_by(FeatureSignal.updated_at.desc())
-                    .first()
-                )
+                return {"status": "ok", "matched": False}
 
-            if matched_signal:
-                matched_signal.status = "approved_shipped"
-                if target_url:
-                    matched_signal.preview_url = target_url
-                db.add(AuditEvent(
-                    signal_id=matched_signal.id,
-                    stage="deploy",
-                    event_type="production_deployment_success",
-                    payload_json=json.dumps({
-                        "environment": environment,
-                        "url": target_url,
-                        "ref": ref
-                    }),
-                ))
-                db.commit()
-                logger.info(f"[webhook] Signal #{matched_signal.id} marked approved_shipped via deployment webhook")
-                return {"status": "ok", "signal_id": matched_signal.id, "shipped": True}
+            matched_signal.status = "approved_shipped"
+            if target_url:
+                matched_signal.preview_url = target_url
+            db.add(AuditEvent(
+                signal_id=matched_signal.id,
+                stage="deploy",
+                event_type="production_deployment_success",
+                payload_json=json.dumps({
+                    "environment": environment,
+                    "url": target_url,
+                    "ref": ref
+                }),
+            ))
+            db.commit()
+            logger.info(f"[webhook] Signal #{matched_signal.id} marked approved_shipped via deployment webhook")
+            return {"status": "ok", "signal_id": matched_signal.id, "shipped": True}
 
     return {"status": "ok", "message": f"Event {event_type} received"}

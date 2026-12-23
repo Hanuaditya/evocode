@@ -1,6 +1,7 @@
 "use client";
 
 import React, { useState, useEffect, useCallback, useRef } from "react";
+import { BACKEND_URL } from "@/lib/config";
 
 interface CommentItem {
   id: number;
@@ -16,8 +17,6 @@ interface CommentItem {
   preview_url?: string | null;
   created_at: string | null;
 }
-
-const BACKEND_URL = process.env.NEXT_PUBLIC_EVOCODE_BACKEND || "http://localhost:8000";
 
 export default function FeedbackComments() {
   const [comments, setComments] = useState<CommentItem[]>([]);

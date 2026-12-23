@@ -24,6 +24,30 @@ import {
   ChevronDown,
   ChevronUp,
 } from "lucide-react";
+import { BACKEND_URL } from "@/lib/config";
+
+interface VisualVerdictObject {
+  passed?: boolean;
+  critique?: string;
+  confidence?: number;
+  console_errors?: string[];
+}
+
+function getScreenshotUrl(rawPath: string): string {
+  const normalized = rawPath.replace(/\\/g, "/");
+  if (normalized.startsWith("http://") || normalized.startsWith("https://")) {
+    return normalized;
+  }
+  if (normalized.startsWith("/static/")) {
+    return `${BACKEND_URL}${normalized}`;
+  }
+  if (normalized.includes("test_screenshots/")) {
+    const filename = normalized.split("test_screenshots/")[1].replace(/^\/+/, "");
+    return `${BACKEND_URL}/static/screenshots/${filename}`;
+  }
+  const filename = normalized.split("/").pop() || normalized;
+  return `${BACKEND_URL}/static/screenshots/${filename}`;
+}
 
 interface CommentItem {
   id: number;
@@ -53,7 +77,7 @@ export interface SignalEvidence {
   diff_patch: string | null;
   before_img_path: string | null;
   after_img_path: string | null;
-  visual_verdict: string | null;
+  visual_verdict: string | VisualVerdictObject | null;
   comments: CommentItem[];
   audit_events: AuditItem[];
 }
@@ -203,7 +227,7 @@ export default function EvidenceReview({ signal }: { signal: SignalEvidence }) {
                 <span className="text-zinc-500 block text-[10px] uppercase font-semibold mb-1">Before Change</span>
                 {signal.before_img_path ? (
                   <img
-                    src={`http://localhost:8000/${signal.before_img_path.replace(/\\/g, "/")}`}
+                    src={getScreenshotUrl(signal.before_img_path)}
                     alt="Before change"
                     className="w-full h-24 object-cover rounded border border-white/10"
                     onError={(e) => {
@@ -220,7 +244,7 @@ export default function EvidenceReview({ signal }: { signal: SignalEvidence }) {
                 <span className="text-zinc-500 block text-[10px] uppercase font-semibold mb-1">After Change</span>
                 {signal.after_img_path ? (
                   <img
-                    src={`http://localhost:8000/${signal.after_img_path.replace(/\\/g, "/")}`}
+                    src={getScreenshotUrl(signal.after_img_path)}
                     alt="After change"
                     className="w-full h-24 object-cover rounded border border-white/10"
                     onError={(e) => {
@@ -237,10 +261,52 @@ export default function EvidenceReview({ signal }: { signal: SignalEvidence }) {
 
             {/* Visual Verifier Critique / Verdict */}
             {signal.visual_verdict && (
-              <div className="p-2.5 rounded-lg bg-emerald-950/20 border border-emerald-500/20 text-[11px] text-emerald-300">
-                <span className="font-semibold block text-[10px] uppercase text-emerald-400 mb-0.5">Visual Verifier Verdict:</span>
-                {signal.visual_verdict}
-              </div>
+              typeof signal.visual_verdict === "string" ? (
+                <div className="p-2.5 rounded-lg bg-emerald-950/20 border border-emerald-500/20 text-[11px] text-emerald-300">
+                  <span className="font-semibold block text-[10px] uppercase text-emerald-400 mb-0.5">Visual Verifier Verdict:</span>
+                  {signal.visual_verdict}
+                </div>
+              ) : (
+                <div
+                  className={`p-2.5 rounded-lg border text-[11px] space-y-1.5 ${
+                    signal.visual_verdict.passed === false
+                      ? "bg-red-950/20 border-red-500/30 text-red-200"
+                      : "bg-emerald-950/20 border-emerald-500/20 text-emerald-300"
+                  }`}
+                >
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="font-semibold text-[10px] uppercase tracking-wider">
+                      Visual Verifier Verdict
+                    </span>
+                    <div className="flex items-center gap-2">
+                      {typeof signal.visual_verdict.confidence === "number" && (
+                        <span className="text-[10px] font-mono opacity-80">
+                          {signal.visual_verdict.confidence}%
+                        </span>
+                      )}
+                      <span
+                        className={`px-2 py-0.5 rounded-full text-[9px] font-bold uppercase tracking-wider border ${
+                          signal.visual_verdict.passed === false
+                            ? "bg-red-500/20 text-red-300 border-red-500/40"
+                            : "bg-emerald-500/20 text-emerald-300 border-emerald-500/40"
+                        }`}
+                      >
+                        {signal.visual_verdict.passed === false ? "Fail" : "Pass"}
+                      </span>
+                    </div>
+                  </div>
+                  {signal.visual_verdict.critique && (
+                    <p className="leading-relaxed opacity-90">{signal.visual_verdict.critique}</p>
+                  )}
+                  {signal.visual_verdict.console_errors && signal.visual_verdict.console_errors.length > 0 && (
+                    <ul className="list-disc ml-4 text-[10px] font-mono text-red-300 space-y-0.5">
+                      {signal.visual_verdict.console_errors.map((err, idx) => (
+                        <li key={idx}>{err}</li>
+                      ))}
+                    </ul>
+                  )}
+                </div>
+              )
             )}
 
             {/* Diff Accordion Toggle */}

@@ -2,7 +2,7 @@ import './globals.css';
 import BugReportWidget from './components/BugReportWidget';
 
 export const metadata = {
-  title: 'My Portfolio',
+  title: 'EvoCode — Autonomous Engineering Dashboard',
   description: 'Welcome to my portfolio website',
 };
 

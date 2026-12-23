@@ -1,11 +1,12 @@
 "use client";
 
 import React, { useState, useEffect } from "react";
+import { BACKEND_URL } from "@/lib/config";
 
 export default function BugReportWidget() {
   const [isOpen, setIsOpen] = useState(false);
   const [bugText, setBugText] = useState("");
-  const [filePath, setFilePath] = useState("src/checkout.js"); 
+  const [filePath, setFilePath] = useState("app/components/About.jsx"); 
   const [status, setStatus] = useState("idle"); // idle, submitting, polling, completed, failed
   const [issueId, setIssueId] = useState(null);
   const [prUrl, setPrUrl] = useState(null);
@@ -17,7 +18,7 @@ export default function BugReportWidget() {
     setErrorMsg("");
 
     try {
-      const response = await fetch("http://127.0.0.1:8000/api/report", {
+      const response = await fetch(`${BACKEND_URL}/api/report`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ bug_text: bugText, file_path: filePath })
@@ -39,7 +40,7 @@ export default function BugReportWidget() {
     if (status === "polling" && issueId) {
       interval = setInterval(async () => {
         try {
-          const res = await fetch(`http://127.0.0.1:8000/api/issues/${issueId}/status`);
+          const res = await fetch(`${BACKEND_URL}/api/issues/${issueId}/status`);
           if (res.ok) {
             const data = await res.json();
             

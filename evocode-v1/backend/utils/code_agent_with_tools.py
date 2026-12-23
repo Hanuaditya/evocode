@@ -10,19 +10,98 @@ Provides both sync and async streaming execution paths.
 
 import os
 import re
+import json
 import logging
 import threading
-from typing import Any, Dict, Optional
+from typing import Any, Dict, Optional, List, Set
 
-from langchain_google_genai import ChatGoogleGenerativeAI
-from langchain_core.messages import HumanMessage, SystemMessage
+from langchain_core.messages import HumanMessage
 from langgraph.prebuilt import create_react_agent
 
-from llm_router import get_coding_llm
+from llm_router import get_coding_llm, call_with_fallback
+from context_engine import build_compact_repo_index, validate_syntax
 from utils.streaming_callback import StreamingCallbackHandler
-from utils.langchain_tools import ALL_TOOLS  # read_file, write_file, list_directory
+from utils.langchain_tools import (
+    ALL_TOOLS,
+    build_tools,
+    set_active_repo_root,
+    track_edited_files,
+    _clean_llm_markdown,
+    _safe_resolve,
+)
 
 logger = logging.getLogger(__name__)
+
+
+def locate_target_files(request_text: str, repo_path: str) -> Dict[str, Any]:
+    """
+    Stage-1 lightweight file locator using the compact AST repo index
+    and the triage LLM (gemini-3.5-flash-lite by default).
+    Filters out any hallucinated paths that do not exist under `repo_path`.
+    """
+    abs_root = os.path.abspath(repo_path)
+    if not os.path.isdir(abs_root):
+        return {"primary_files": [], "related_files": [], "reason": f"Repo path not found: {repo_path}"}
+
+    repo_index = build_compact_repo_index(abs_root)
+    system_prompt = (
+        "You are a precise codebase file locator. Given a user request and a compact AST repo index, "
+        "identify ONLY existing files from the index that need to be modified or inspected. "
+        "Return ONLY valid raw JSON with no markdown fencing and exact keys: "
+        '{"primary_files": [...], "related_files": [...], "reason": "..."}.'
+    )
+    prompt = (
+        f"REQUEST:\n{request_text}\n\n"
+        f"REPO INDEX:\n{repo_index}\n\n"
+        "Return the JSON object identifying primary_files (files to edit) and related_files "
+        "(supporting files to inspect). Use exact relative paths from the index only."
+    )
+
+    try:
+        raw = call_with_fallback(
+            prompt=prompt,
+            system_prompt=system_prompt,
+            purpose="triage",
+            temperature=0.0,
+        ).strip()
+        if raw.startswith("```"):
+            raw = raw.split("\n", 1)[-1].rsplit("```", 1)[0].strip()
+        # Extract JSON object if surrounded by stray prose
+        json_start = raw.find("{")
+        json_end = raw.rfind("}")
+        if json_start != -1 and json_end != -1 and json_end > json_start:
+            raw = raw[json_start:json_end + 1]
+        data = json.loads(raw)
+    except Exception as exc:
+        logger.warning(f"[locate_target_files] Locator LLM failed: {exc}")
+        return {"primary_files": [], "related_files": [], "reason": f"Locator failed: {exc}"}
+
+    def _validate_paths(items: Any) -> List[str]:
+        if not isinstance(items, list):
+            return []
+        valid: List[str] = []
+        for item in items:
+            if not isinstance(item, str):
+                continue
+            rel = item.strip().replace("\\", "/")
+            if rel.startswith("./"):
+                rel = rel[2:]
+            rel = rel.lstrip("/")
+            if not rel:
+                continue
+            full = os.path.abspath(os.path.join(abs_root, rel))
+            if not (full.startswith(abs_root + os.sep) and os.path.isfile(full)):
+                logger.warning(f"[locate_target_files] Filtered out non-existent/hallucinated path: {item!r}")
+                continue
+            if rel not in valid:
+                valid.append(rel)
+        return valid
+
+    return {
+        "primary_files": _validate_paths(data.get("primary_files", [])),
+        "related_files": _validate_paths(data.get("related_files", [])),
+        "reason": str(data.get("reason", "")),
+    }
 
 # ---------------------------------------------------------------------------
 # System prompt
@@ -75,23 +154,27 @@ class CodeAgentWithTools:
     # Safeguard limits (equivalent to AgentExecutor.max_iterations /
     # max_execution_time).  Adjust here to tune quota vs. thoroughness.
     # ------------------------------------------------------------------
-    MAX_ITERATIONS     = 5   # LangGraph recursion_limit: max tool-call round-trips
-    MAX_EXECUTION_TIME = 45  # Wall-clock seconds before thread is abandoned
+    MAX_ITERATIONS     = 15  # LangGraph recursion_limit: max tool-call round-trips
+    MAX_EXECUTION_TIME = 90  # Wall-clock seconds before thread is abandoned
 
-    def __init__(self) -> None:
+    def __init__(self, repo_root: Optional[str] = None) -> None:
+        self.repo_root = os.path.abspath(repo_root) if repo_root else None
         self.model = get_coding_llm(temperature=0.0)
 
-        # Build the LangGraph react agent (replaces AgentExecutor)
+        # Default LangGraph agent (per-run calls rebuild tools bound to active worktree)
         self._agent = create_react_agent(
             model=self.model,
-            tools=ALL_TOOLS,
+            tools=build_tools(self.repo_root) if self.repo_root else ALL_TOOLS,
             prompt=_SYSTEM_PROMPT,
         )
 
         logger.info(
             f"[CodeAgentWithTools] Initialized with {getattr(self.model, 'model', 'llm')} + langgraph "
-            f"(max_iterations={self.MAX_ITERATIONS}, timeout={self.MAX_EXECUTION_TIME}s)"
+            f"(max_iterations={self.MAX_ITERATIONS}, timeout={self.MAX_EXECUTION_TIME}s, repo_root={self.repo_root or 'env'})"
         )
+
+    def _effective_repo_root(self) -> str:
+        return self.repo_root or os.path.abspath(os.getenv("REPO_PATH", "."))
 
     # ------------------------------------------------------------------
     # Prompt builder
@@ -102,55 +185,85 @@ class CodeAgentWithTools:
         bug_description: str,
         target_file_path: str,
         build_plan: Optional[str] = None,
+        repo_index: Optional[str] = None,
+        located_files: Optional[Dict[str, Any]] = None,
     ) -> str:
-        plan_section = f"Plan: {build_plan}" if build_plan else ""
+        plan_section = f"\nPlan:\n{build_plan}\n" if build_plan else ""
+        located_section = ""
+        if located_files:
+            pf = ", ".join(located_files.get("primary_files", [])) or target_file_path
+            rf = ", ".join(located_files.get("related_files", [])) or "none"
+            reason = located_files.get("reason", "")
+            located_section = (
+                f"\nLocated Target Files:\n"
+                f"- Primary files: {pf}\n"
+                f"- Related files: {rf}\n"
+                + (f"- Reason: {reason}\n" if reason else "")
+            )
+        index_section = f"\nCompact AST Repo Index:\n{repo_index}\n" if repo_index else ""
         return f"""Fix this task: {bug_description}
 
 Primary Target File: {target_file_path}
-{plan_section}
-
+{located_section}{plan_section}{index_section}
 INSTRUCTIONS:
-1. Read the primary target file with read_file.
+1. Read the primary target file with read_file (returns 001: ... line numbers).
 2. Read related files if needed (e.g. components, layout, config).
-3. Find the EXACT text to replace.
-4. Use replace_in_file with exact old/new text.
+3. Find the EXACT unique block of text to replace.
+4. Use replace_in_file with exact old/new text preserving exact leading indentation.
 5. If related files also need corresponding adjustments (like props, button handlers, or imports), use replace_in_file on them too.
 6. Be precise - match exact whitespace and formatting.
 
 Tools available:
-- read_file(path)
-- replace_in_file(path, old_text, new_text)
+- read_file(filepath)
+- list_directory(dirpath)
+- search_codebase(query, file_pattern)
+- replace_in_file(file_path, exact_old_text, new_text)
 
 DO NOT regenerate entire files. Only replace what needs changing.
 """
-
 
     def fix_with_context(
         self,
         bug_description: str,
         target_file_path: str,
         build_plan: Optional[str] = None,
+        repo_index: Optional[str] = None,
+        located_files: Optional[Dict[str, Any]] = None,
     ) -> Dict[str, Any]:
         """
-        Synchronous agent run with hard limits:
-          - recursion_limit  : caps the number of LangGraph node iterations
-                               (≈ max tool-call round-trips).
-          - MAX_EXECUTION_TIME: kills the agent thread if it hangs past the
-                               wall-clock deadline (equivalent to
-                               AgentExecutor.max_execution_time).
+        Synchronous agent run with hard limits, worktree-scoped tools, and
+        deterministic edited-file tracking.
         """
-        prompt = self.create_prompt(bug_description, target_file_path, build_plan)
+        effective_root = self._effective_repo_root()
+        if repo_index is None and os.path.isdir(effective_root):
+            repo_index = build_compact_repo_index(effective_root)
+        prompt = self.create_prompt(
+            bug_description,
+            target_file_path,
+            build_plan=build_plan,
+            repo_index=repo_index,
+            located_files=located_files,
+        )
 
-        # Container for thread result / exception
+        edited_files: Set[str] = set()
+        scoped_tools = build_tools(effective_root, edited_files=edited_files)
+        scoped_agent = create_react_agent(
+            model=self.model,
+            tools=scoped_tools,
+            prompt=_SYSTEM_PROMPT,
+        )
+
         outcome: Dict[str, Any] = {}
         exc_holder: list = []
 
         def _invoke() -> None:
             try:
-                result = self._agent.invoke(
-                    {"messages": [HumanMessage(content=prompt)]},
-                    config={"recursion_limit": self.MAX_ITERATIONS},  # ← hard iteration cap
-                )
+                with set_active_repo_root(effective_root), track_edited_files() as ctx_edited:
+                    result = scoped_agent.invoke(
+                        {"messages": [HumanMessage(content=prompt)]},
+                        config={"recursion_limit": self.MAX_ITERATIONS},
+                    )
+                    edited_files.update(ctx_edited)
 
                 final_output = ""
                 if "messages" in result and result["messages"]:
@@ -162,30 +275,47 @@ DO NOT regenerate entire files. Only replace what needs changing.
 
                 logger.info(
                     f"[CodeAgentWithTools] fix_with_context complete. "
-                    f"Output length: {len(final_output)}"
+                    f"Output length: {len(final_output)}, edited_files={sorted(edited_files)}"
                 )
-                outcome["result"] = {"success": True, "output": final_output, "error": None}
+                outcome["result"] = {
+                    "success": True,
+                    "output": final_output,
+                    "error": None,
+                    "edited_files": sorted(edited_files),
+                }
             except Exception as exc:
                 exc_holder.append(exc)
 
         worker = threading.Thread(target=_invoke, daemon=True)
         worker.start()
-        worker.join(timeout=self.MAX_EXECUTION_TIME)  # ← wall-clock timeout
+        worker.join(timeout=self.MAX_EXECUTION_TIME)
 
         if worker.is_alive():
-            # Thread is still running → timed out
             logger.error(
                 f"[CodeAgentWithTools] ⏱ Agent timed out after {self.MAX_EXECUTION_TIME}s "
                 f"— aborting tool-based attempt."
             )
-            return {"success": False, "output": "", "error": f"Agent timed out after {self.MAX_EXECUTION_TIME}s"}
+            return {
+                "success": False,
+                "output": "",
+                "error": f"Agent timed out after {self.MAX_EXECUTION_TIME}s",
+                "edited_files": sorted(edited_files),
+            }
 
         if exc_holder:
             err = exc_holder[0]
             logger.error(f"[CodeAgentWithTools] fix_with_context error: {err}")
-            return {"success": False, "output": "", "error": str(err)}
+            return {
+                "success": False,
+                "output": "",
+                "error": str(err),
+                "edited_files": sorted(edited_files),
+            }
 
-        return outcome.get("result", {"success": False, "output": "", "error": "No result captured"})
+        return outcome.get(
+            "result",
+            {"success": False, "output": "", "error": "No result captured", "edited_files": sorted(edited_files)},
+        )
 
     # ------------------------------------------------------------------
     # Fallback execution (direct LLM when tools malfunction)
@@ -198,23 +328,42 @@ DO NOT regenerate entire files. Only replace what needs changing.
         build_plan: Optional[str] = None,
     ) -> Dict[str, Any]:
         """
-        Attempt tool-based fix first. If the agent fails to call write_file
-        (e.g., MALFORMED_FUNCTION_CALL), fall back to asking Gemini to generate
-        the fixed code directly and write it ourselves.
+        Runs two-stage localization + ReAct tool-based fix first.
+        Success is determined strictly from the edited-files tracker (not LLM prose).
+        Falls back to direct generation with AST validation before writing.
         """
+        effective_root = self._effective_repo_root()
+        repo_index = build_compact_repo_index(effective_root) if os.path.isdir(effective_root) else None
+        located = locate_target_files(bug_description, effective_root) if os.path.isdir(effective_root) else None
+        if located and located.get("primary_files") and not target_file_path:
+            target_file_path = located["primary_files"][0]
+
         logger.info(f"[CodeAgentWithTools] 🔧 Attempting tool-based fix for {target_file_path}")
 
         # ── Attempt 1: ReAct agent with tools ────────────────────────────
         try:
-            result = self.fix_with_context(bug_description, target_file_path, build_plan)
+            result = self.fix_with_context(
+                bug_description,
+                target_file_path,
+                build_plan=build_plan,
+                repo_index=repo_index,
+                located_files=located,
+            )
             out_str = str(result.get("output", ""))
+            edited_files = result.get("edited_files", [])
 
-            if result.get("success") and any(phrase in out_str for phrase in ["Successfully wrote", "Successfully replaced", "✅"]):
-                logger.info("[CodeAgentWithTools] ✅ Tool-based fix succeeded")
-                return {"success": True, "method": "tools", "output": out_str, "error": None}
+            if result.get("success") and edited_files:
+                logger.info(f"[CodeAgentWithTools] ✅ Tool-based fix succeeded — edited {edited_files}")
+                return {
+                    "success": True,
+                    "method": "tools",
+                    "output": out_str,
+                    "edited_files": edited_files,
+                    "error": None,
+                }
 
             logger.warning(
-                "[CodeAgentWithTools] ⚠️ Agent ran but write_file / replace_in_file was not confirmed. "
+                "[CodeAgentWithTools] ⚠️ Agent ran but no file edits were recorded by tracker. "
                 f"Output: {out_str[:200]}"
             )
         except Exception as exc:
@@ -223,8 +372,9 @@ DO NOT regenerate entire files. Only replace what needs changing.
         # ── Attempt 2: Direct LLM generation fallback ─────────────────────
         logger.info("[CodeAgentWithTools] 🔄 Falling back to direct code generation")
         try:
-            repo_path = os.getenv("REPO_PATH", ".")
-            file_full_path = os.path.join(repo_path, target_file_path)
+            file_full_path, err = _safe_resolve(target_file_path, repo_root=effective_root)
+            if err:
+                return {"success": False, "method": "direct", "output": "", "error": err}
 
             with open(file_full_path, "r", encoding="utf-8") as fh:
                 current_content = fh.read()
@@ -242,21 +392,14 @@ DO NOT regenerate entire files. Only replace what needs changing.
             if build_plan:
                 direct_prompt += f"\n\nBUILD PLAN (for context only — do not deviate from SURGICAL RULES):\n{build_plan}"
 
-            # Call LLM without tools — plain generation using self.model
             response = self.model.invoke([HumanMessage(content=direct_prompt)])
             if isinstance(response.content, list):
                 raw_output = "".join([p.get("text", "") if isinstance(p, dict) else str(p) for p in response.content])
             else:
                 raw_output = str(response.content)
 
-            # Extract the code block from the response
-            import re
-            code_match = re.search(r"```(?:\w+)?\n([\s\S]*?)```", raw_output)
-            if not code_match:
-                # No fenced block — treat the whole response as code
-                new_content = raw_output.strip()
-            else:
-                new_content = code_match.group(1).strip()
+            code_match = re.search(r"```[a-zA-Z0-9_-]*\r?\n([\s\S]*?)\r?\n```", raw_output)
+            new_content = code_match.group(1) if code_match else _clean_llm_markdown(raw_output)
 
             if not new_content.strip():
                 return {
@@ -266,19 +409,30 @@ DO NOT regenerate entire files. Only replace what needs changing.
                     "error": "Direct generation returned empty content",
                 }
 
-            # Write the file ourselves
+            # AST Syntax Validation BEFORE writing to disk
+            is_valid, syntax_err = validate_syntax(target_file_path, new_content)
+            if not is_valid:
+                logger.error(f"[CodeAgentWithTools] ❌ Direct fallback rejected due to syntax error: {syntax_err}")
+                return {
+                    "success": False,
+                    "method": "direct",
+                    "output": "",
+                    "error": f"Direct fallback syntax validation failed: {syntax_err}",
+                }
+
             with open(file_full_path, "w", encoding="utf-8") as fh:
                 fh.write(new_content)
 
             byte_count = len(new_content.encode("utf-8"))
             logger.info(
                 f"[CodeAgentWithTools] ✅ Direct fallback wrote {byte_count:,} bytes "
-                f"to {target_file_path!r}"
+                f"to {target_file_path!r} (AST verified)"
             )
             return {
                 "success": True,
                 "method": "direct",
-                "output": f"✅ Successfully wrote {len(new_content):,} chars ({byte_count:,} bytes) to '{target_file_path}'",
+                "output": f"✅ Successfully wrote {len(new_content):,} chars ({byte_count:,} bytes) to '{target_file_path}' (AST verified)",
+                "edited_files": [target_file_path.replace("\\", "/")],
                 "error": None,
             }
 
@@ -300,47 +454,60 @@ DO NOT regenerate entire files. Only replace what needs changing.
         """
         Async agent run that streams every lifecycle event through the provided
         callback_handler into its asyncio.Queue, enabling SSE real-time delivery.
-
-        IMPORTANT: This method is async — callers must await it.
         """
-        prompt = self.create_prompt(bug_description, target_file_path, build_plan)
+        effective_root = self._effective_repo_root()
+        repo_index = build_compact_repo_index(effective_root) if os.path.isdir(effective_root) else None
+        located = locate_target_files(bug_description, effective_root) if os.path.isdir(effective_root) else None
+        prompt = self.create_prompt(
+            bug_description,
+            target_file_path,
+            build_plan=build_plan,
+            repo_index=repo_index,
+            located_files=located,
+        )
+        edited_files: Set[str] = set()
+        scoped_agent = create_react_agent(
+            model=self.model,
+            tools=build_tools(effective_root, edited_files=edited_files),
+            prompt=_SYSTEM_PROMPT,
+        )
         final_output = ""
 
         try:
-            async for event in self._agent.astream_events(
-                {"messages": [HumanMessage(content=prompt)]},
-                version="v2",
-                config={"callbacks": [callback_handler]},
-            ):
-                kind = event.get("event", "")
+            with set_active_repo_root(effective_root), track_edited_files() as ctx_edited:
+                async for event in scoped_agent.astream_events(
+                    {"messages": [HumanMessage(content=prompt)]},
+                    version="v2",
+                    config={"callbacks": [callback_handler], "recursion_limit": self.MAX_ITERATIONS},
+                ):
+                    kind = event.get("event", "")
 
-                # Capture final answer
-                if kind == "on_chain_end":
-                    data = event.get("data", {})
-                    output_val = data.get("output", {})
-                    if isinstance(output_val, dict):
-                        msgs = output_val.get("messages", [])
-                        if msgs:
-                            raw_c = msgs[-1].content
-                            if isinstance(raw_c, list):
-                                final_output = "".join([p.get("text", "") if isinstance(p, dict) else str(p) for p in raw_c])
-                            else:
-                                final_output = str(raw_c)
-                    elif isinstance(output_val, list):
-                        final_output = "".join([p.get("text", "") if isinstance(p, dict) else str(p) for p in output_val])
-                    elif isinstance(output_val, str):
-                        final_output = output_val
+                    if kind == "on_chain_end":
+                        data = event.get("data", {})
+                        output_val = data.get("output", {})
+                        if isinstance(output_val, dict):
+                            msgs = output_val.get("messages", [])
+                            if msgs:
+                                raw_c = msgs[-1].content
+                                if isinstance(raw_c, list):
+                                    final_output = "".join([p.get("text", "") if isinstance(p, dict) else str(p) for p in raw_c])
+                                else:
+                                    final_output = str(raw_c)
+                        elif isinstance(output_val, list):
+                            final_output = "".join([p.get("text", "") if isinstance(p, dict) else str(p) for p in output_val])
+                        elif isinstance(output_val, str):
+                            final_output = output_val
 
-                # Stream individual tokens to the queue
-                elif kind == "on_chat_model_stream":
-                    chunk = event.get("data", {}).get("chunk")
-                    if chunk and hasattr(chunk, "content") and chunk.content:
-                        await callback_handler.queue.put(
-                            {"type": "token", "data": chunk.content}
-                        )
+                    elif kind == "on_chat_model_stream":
+                        chunk = event.get("data", {}).get("chunk")
+                        if chunk and hasattr(chunk, "content") and chunk.content:
+                            await callback_handler.queue.put(
+                                {"type": "token", "data": chunk.content}
+                            )
+                edited_files.update(ctx_edited)
 
             logger.info("[CodeAgentWithTools] fix_with_context_streaming complete")
-            return {"success": True, "output": final_output, "error": None}
+            return {"success": True, "output": final_output, "edited_files": sorted(edited_files), "error": None}
 
         except Exception as exc:
             logger.error(f"[CodeAgentWithTools] fix_with_context_streaming error: {exc}")

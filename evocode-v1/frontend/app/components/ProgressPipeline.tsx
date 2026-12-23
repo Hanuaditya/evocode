@@ -1,6 +1,7 @@
 "use client";
 
 import React, { useEffect, useState } from "react";
+import { BACKEND_URL } from "@/lib/config";
 
 interface ProgressPipelineProps {
   issueId: number;
@@ -23,7 +24,7 @@ export default function ProgressPipeline({ issueId, onComplete }: ProgressPipeli
 
     const pollStatus = async () => {
       try {
-        const res = await fetch(`http://127.0.0.1:8000/api/issues/${issueId}/status`);
+        const res = await fetch(`${BACKEND_URL}/api/issues/${issueId}/status`);
         if (!res.ok) return;
         const data = await res.json();
 

@@ -14,8 +14,7 @@ import { AnimatedShinyText } from "./ui/animated-shiny-text";
 import { Spotlight } from "./ui/spotlight";
 import { GooeyInput } from "./ui/gooey-input";
 import { RefreshCw } from "lucide-react";
-
-const BACKEND = "http://localhost:8000";
+import { BACKEND_URL } from "@/lib/config";
 
 // ── Types ──────────────────────────────────────────────────────────────────
 interface Signal {
@@ -71,7 +70,7 @@ export default function TriageDashboard() {
     setLoading(true);
     setError(null);
     try {
-      const res = await fetch(`${BACKEND}/api/signals?sort=recent`);
+      const res = await fetch(`${BACKEND_URL}/api/signals?sort=recent`);
       if (!res.ok) throw new Error(`Backend returned ${res.status}`);
       const data: Signal[] = await res.json();
       setSignals(data);

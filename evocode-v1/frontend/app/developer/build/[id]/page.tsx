@@ -37,8 +37,7 @@ import {
   BreadcrumbPage,
   BreadcrumbSeparator,
 } from "@/components/ui/breadcrumb";
-
-const BACKEND = "http://localhost:8000";
+import { BACKEND_URL } from "@/lib/config";
 
 // ── Types ──────────────────────────────────────────────────────────────────
 interface Comment {
@@ -124,7 +123,7 @@ export default function IssueDetailPage({ params }: { params: { id: string } }) 
     setSignalLoading(true);
     setSignalError(null);
     try {
-      const res = await fetch(`${BACKEND}/api/signals/${signalId}`);
+      const res = await fetch(`${BACKEND_URL}/api/signals/${signalId}`);
       if (!res.ok) throw new Error(`Signal not found (${res.status})`);
       const data: SignalDetail = await res.json();
       setSignal(data);
@@ -163,7 +162,7 @@ export default function IssueDetailPage({ params }: { params: { id: string } }) 
 
     try {
       // 1a. Create the issue in the DB
-      const reportRes = await fetch(`${BACKEND}/api/report`, {
+      const reportRes = await fetch(`${BACKEND_URL}/api/report`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
@@ -177,7 +176,7 @@ export default function IssueDetailPage({ params }: { params: { id: string } }) 
       setStage("planning");
 
       // 1b. Ask Gemini to write the implementation plan
-      const planRes = await fetch(`${BACKEND}/api/issues/${issue_id}/plan`, {
+      const planRes = await fetch(`${BACKEND_URL}/api/issues/${issue_id}/plan`, {
         method: "POST",
       });
       if (!planRes.ok) throw new Error("Failed to generate plan");
@@ -197,7 +196,7 @@ export default function IssueDetailPage({ params }: { params: { id: string } }) 
     setErrorMsg(null);
 
     try {
-      const execRes = await fetch(`${BACKEND}/api/issues/${backendIssueId}/execute`, {
+      const execRes = await fetch(`${BACKEND_URL}/api/issues/${backendIssueId}/execute`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ approved_plan: planText }),
@@ -206,7 +205,7 @@ export default function IssueDetailPage({ params }: { params: { id: string } }) 
 
       // Poll every 5s
       const poll = async () => {
-        const statusRes = await fetch(`${BACKEND}/api/issues/${backendIssueId}/status`);
+        const statusRes = await fetch(`${BACKEND_URL}/api/issues/${backendIssueId}/status`);
         const data = await statusRes.json();
         if (data.status === "completed") {
           setPrUrl(data.pr_url || null);
@@ -235,7 +234,7 @@ export default function IssueDetailPage({ params }: { params: { id: string } }) 
     setShippingLoading(true);
     setShipMessage(null);
     try {
-      const res = await fetch(`${BACKEND}/api/signals/${signalId}/approve?override_confidence=${override}`, {
+      const res = await fetch(`${BACKEND_URL}/api/signals/${signalId}/approve?override_confidence=${override}`, {
         method: "POST",
       });
       if (!res.ok) {
@@ -263,7 +262,7 @@ export default function IssueDetailPage({ params }: { params: { id: string } }) 
     setRejectingLoading(true);
     setShipMessage(null);
     try {
-      const res = await fetch(`${BACKEND}/api/signals/${signalId}/reject`, {
+      const res = await fetch(`${BACKEND_URL}/api/signals/${signalId}/reject`, {
         method: "POST",
       });
       if (!res.ok) {
